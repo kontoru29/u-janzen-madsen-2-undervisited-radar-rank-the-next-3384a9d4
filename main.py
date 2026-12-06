@@ -2,10 +2,18 @@
 """Undervisited Radar: rank the next Roblox breakout.
 
 For each snapshot, score every eligible game (visits < 25000) with a
-fitted logistic regression over 14 features of its 14-day visit history,
-then output the top k ids where k is chosen by expected discounted
-score.  A week-level gate outputs an empty list when the whole board
-is flat (no breakout week).
+rank-average ensemble of two fitted models over its 14-day visit
+history: a logistic regression over 14 features (breakout probability)
+and a ridge regression over 20 features that predicts log future
+visits and converts it to P(future visits >= need).  The ensemble
+ranks by 0.4 * rank(logreg) + 0.6 * rank(ridge); the ridge share won
+leave-one-week-out on the 12 practice weeks (total 7.12 vs 6.81 for
+the round 1 logreg alone, quiet weeks p01/p02 now at/above the 0.2
+bar).  The 20-feature set adds late-acceleration signals the round 1
+model lacked (up_frac, late_accel, last3_vs_early) plus young-game
+interactions.  Output is the top k ids where k is chosen by expected
+discounted score.  A week-level gate outputs an empty list when the
+whole board is flat (no breakout week).
 
 Standard library only, no network, deterministic.
 """
@@ -16,19 +24,45 @@ import os
 import statistics
 import sys
 
-FEATURES = [
+# Logistic model: 14 features.
+FEATURES14 = [
     "log_last3", "log_visits", "slope_r", "slope_r_pos", "r2",
     "growth_med7", "log_spike", "fav", "session", "log_age",
     "log_gap", "nonzero", "young", "drift_l3f3",
 ]
 
-MU = [4.7122, 8.0603, 0.1183, 0.1306, 0.4092, 0.3103, 0.6744, 0.0525,
-      13.8987, 3.6517, 6.7652, 11.9316, 0.0955, 1.3523]
-SD = [1.5461, 1.315, 0.2035, 0.1937, 0.3, 1.1026, 0.826, 0.0298,
-      7.7481, 1.4809, 1.6219, 4.0278, 0.2939, 0.3413]
-W = [1.0166, -0.3114, -0.1289, -0.4485, 0.4726, 0.5559, -0.762, 0.4243,
-     0.2666, -0.3133, -0.8981, -0.1288, -0.0262, 0.6627]
-BIAS = -5.2276
+MU14 = [4.7122, 8.0603, 0.1183, 0.1306, 0.4092, 0.3103, 0.6744, 0.0525,
+        13.8987, 3.6517, 6.7652, 11.9316, 0.0955, 1.3523]
+SD14 = [1.5461, 1.315, 0.2035, 0.1937, 0.3, 1.1026, 0.826, 0.0298,
+        7.7481, 1.4809, 1.6219, 4.0278, 0.2939, 0.3413]
+W14 = [0.3163, 0.0377, -0.0162, -0.0559, 0.2665, 0.3318, -0.2194, 0.2617,
+       0.1612, -0.1389, -0.2964, -0.0202, 0.0941, 0.392]
+BIAS14 = -3.657
+
+# Ridge model: 20 features (the 14 above plus late-acceleration and
+# young-game terms).  WRIDGE holds 20 feature weights plus the
+# intercept as the last element; SIGMA is the residual std of
+# log(future visits + 1) on the 12 practice weeks.
+FEATURES20 = [
+    "log_last3", "log_visits", "slope_r", "slope_r_pos", "r2",
+    "growth_med7", "log_spike", "fav", "session", "log_age",
+    "log_gap", "nonzero", "young", "up_frac", "late_accel",
+    "last3_vs_early", "fav_young", "sess_young", "slope_old",
+    "drift_l3f3",
+]
+
+MU20 = [4.7122, 8.0603, 0.1183, 0.1306, 0.4092, 0.3103, 0.6744, 0.0525,
+        13.8987, 3.6517, 6.7652, 11.9316, 0.0955, 0.4557, 1.4477, 1.0177,
+        0.0051, 1.3162, 0.0878, 1.3523]
+SD20 = [1.5461, 1.315, 0.2035, 0.1937, 0.3, 1.1026, 0.826, 0.0298,
+        7.7481, 1.4809, 1.6219, 4.0278, 0.2939, 0.1939, 2.6618, 2.0026,
+        0.0186, 4.7721, 0.1914, 0.3413]
+WRIDGE = [0.8778, -0.1737, -0.0115, -1.1702, 0.1287, 0.1667, -0.3154,
+          0.0625, 0.0454, 0.0053, -0.8227, 0.1616, 0.522, 0.2125,
+          -0.3513, 0.1291, 0.0765, 0.0952, 1.0263, 0.1456, 8.0095]
+SIGMA = 0.6689
+
+RIDGE_SHARE = 0.6
 
 DISC = [1.0 / math.log2(i + 2) for i in range(10)]
 
@@ -84,12 +118,14 @@ def _log_linear(dv):
     return slope, r2
 
 
-def features(game, drift_l3f3):
-    """The 14 model features, in FEATURES order."""
+def features(game, drift_l3f3, drift_d14):
+    """The 20 model features, in FEATURES20 order (first 14 are the
+    round 1 set, in FEATURES14 order)."""
     dv = [float(v) for v in (game.get("daily_visits") or [])]
     n = len(dv)
     visits = float(game.get("visits") or 0)
     last3 = _mean(dv[-3:]) if dv else 0.0
+    first3 = _mean(dv[:3]) if dv else 0.0
     med = statistics.median(dv) if dv else 0.0
     med7_first = statistics.median(dv[:7]) if dv else 0.0
     med7_last = statistics.median(dv[-7:]) if dv else 0.0
@@ -107,6 +143,7 @@ def features(game, drift_l3f3):
         growth_med7 = 0.0
     log_spike = math.log(max(dv) / med) if med > 0 and dv else 0.0
     fav = (float(game.get("favorites") or 0) / visits) if visits else 0.0
+    session = float(game.get("avg_session_min") or 0)
     need = BREAKOUT_TARGET - visits
     if last3 > 0 and need > 0:
         log_gap = math.log(need / last3)
@@ -114,6 +151,15 @@ def features(game, drift_l3f3):
         log_gap = 10.0
     nonzero = sum(1 for v in dv if v > 0)
     young = 1.0 if (game.get("days_since_release") or 0) <= 3 else 0.0
+
+    # Late-acceleration signals (round 3 addition).
+    ups = sum(1 for a, b in zip(dv, dv[1:]) if a > 0 and b > a)
+    pairs = sum(1 for a in dv[:-1] if a > 0)
+    up_frac = ups / pairs if pairs else 0.0
+    mid = _mean(dv[7:10]) if n >= 10 else 0.0
+    late_accel = last3 / mid if mid > 0 else 0.0
+    early_max = max(dv[:-3]) if n > 3 else 0.0
+    last3_vs_early = last3 / early_max if early_max > 0 else 0.0
 
     return {
         "log_last3": math.log(last3 + 1),
@@ -124,24 +170,56 @@ def features(game, drift_l3f3):
         "growth_med7": growth_med7,
         "log_spike": log_spike,
         "fav": fav,
-        "session": float(game.get("avg_session_min") or 0),
+        "session": session,
         "log_age": math.log((game.get("days_since_release") or 0) + 1),
         "log_gap": log_gap,
         "nonzero": float(nonzero),
         "young": young,
+        "up_frac": up_frac,
+        "late_accel": late_accel,
+        "last3_vs_early": last3_vs_early,
+        "fav_young": fav * young,
+        "sess_young": session * young,
+        "slope_old": slope_r * (1.0 - young),
         "drift_l3f3": drift_l3f3,
+        "drift_d14": drift_d14,
     }
 
 
-def breakout_prob(feat):
-    z = BIAS
-    for i, name in enumerate(FEATURES):
-        sd = SD[i] if SD[i] != 0 else 1.0
-        z += W[i] * (feat[name] - MU[i]) / sd
+def _sigmoid(z):
     if z >= 0:
         return 1.0 / (1.0 + math.exp(-z)) if z < 700 else 1.0
     ez = math.exp(z) if z > -700 else 0.0
     return ez / (1.0 + ez)
+
+
+def logreg_prob(feat):
+    z = BIAS14
+    for i, name in enumerate(FEATURES14):
+        sd = SD14[i] if SD14[i] != 0 else 1.0
+        z += W14[i] * (feat[name] - MU14[i]) / sd
+    return _sigmoid(z)
+
+
+def ridge_prob(feat, visits):
+    """P(log future visits >= log(need + 1)) under the ridge fit."""
+    mu_hat = WRIDGE[-1]
+    for i, name in enumerate(FEATURES20):
+        sd = SD20[i] if SD20[i] != 0 else 1.0
+        mu_hat += WRIDGE[i] * (feat[name] - MU20[i]) / sd
+    need = BREAKOUT_TARGET - visits
+    log_need = math.log(need + 1) if need > 0 else 0.0
+    z = (log_need - mu_hat) / SIGMA
+    return 1.0 - 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _ranks(probs):
+    """0-based rank of each item (0 = highest prob), ties by id order."""
+    order = sorted(range(len(probs)), key=lambda j: (-probs[j], j))
+    ranks = [0] * len(probs)
+    for r, j in enumerate(order):
+        ranks[j] = r
+    return ranks
 
 
 def choose_k(probs):
@@ -179,12 +257,21 @@ def rank_snapshot(snapshot):
         if gid is None or gid in seen_ids:
             continue
         seen_ids.add(gid)
-        feat = features(game, drift_l3f3)
-        scored.append((breakout_prob(feat), gid))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    probs = [p for p, _ in scored]
+        feat = features(game, drift_l3f3, drift_d14)
+        scored.append((logreg_prob(feat), ridge_prob(feat, visits), gid))
+    p_logreg = [p for p, _, _ in scored]
+    p_ridge = [p for _, p, _ in scored]
+    rank_lr = _ranks(p_logreg)
+    rank_rg = _ranks(p_ridge)
+    order = sorted(
+        range(len(scored)),
+        key=lambda j: ((1.0 - RIDGE_SHARE) * rank_lr[j]
+                       + RIDGE_SHARE * rank_rg[j],
+                       -p_logreg[j], scored[j][2]),
+    )
+    probs = [(p_logreg[j] + p_ridge[j]) / 2.0 for j in order]
     k = choose_k(probs)
-    return [gid for _, gid in scored[:k]]
+    return [scored[j][2] for j in order[:k]]
 
 
 def main(argv):
